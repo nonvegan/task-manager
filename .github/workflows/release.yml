@@ -87,14 +87,18 @@ jobs:
       - name: Test the collection of data
         shell: pwsh
         run: |
-          foreach ($test in Get-ChildItem tests -Filter *.exe) {
-            & $test.FullName
-            if ($LASTEXITCODE) { throw "$($test.Name) failed" }
+          $failed = foreach ($test in Get-ChildItem tests -Filter *.exe) {
+            & $test.FullName | Out-Host
+            if ($LASTEXITCODE) { $test.Name }
           }
+          if ($failed) { throw "failed: $failed" }
+      # Also after a failed test, so that one run shows everything that is wrong.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() }}
         with:
           name: task-manager
       - name: Start it, start it again, close it
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

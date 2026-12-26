@@ -30,14 +30,18 @@ pub fn is_critical(pid: u32) -> Option<bool> {
     critical(&open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?)
 }
 
-/// Whether the number still belongs to the process that was started at `created`.
-fn same(process: &Handle, created: u64) -> bool {
+/// When a process started and ended, 0 if it still runs.
+fn times(process: &Handle) -> Option<(u64, u64)> {
     let mut times = [FILETIME::default(); 4];
     let [start, end, kernel, user] = &mut times;
-    if unsafe { GetProcessTimes(process.0, start, end, kernel, user) }.is_err() {
-        return true;
-    }
-    created == 0 || u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime) == created
+    unsafe { GetProcessTimes(process.0, start, end, kernel, user) }.ok()?;
+    let number = |time: &FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Some((number(start), number(end)))
+}
+
+/// Windows keeps a process that has ended for as long as another one holds on to it.
+fn over(process: &Handle) -> bool {
+    times(process).is_some_and(|(_, end)| end != 0)
 }
 
 /// Ends a process at once. If the number belongs to another process by now, there is nothing to end.
@@ -48,10 +52,19 @@ pub fn end(pid: u32, created: u64) -> Result<()> {
         Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
         Err(error) => return Err(error),
     };
-    if !same(&target, created) {
+    let other = times(&target).is_some_and(|(start, _)| created != 0 && start != created);
+    if other || over(&target) {
         return Ok(());
     }
-    unsafe { TerminateProcess(target.0, 1) }
+    let answer = unsafe { TerminateProcess(target.0, 1) };
+    // Access is also denied to a process that is about to end by itself.
+    for _ in 0..5 {
+        if answer.is_ok() || over(&target) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    answer
 }
 
 /// Asks windows to close, waits a moment, and answers whether the process is gone. An app that wants to ask something
@@ -142,6 +155,7 @@ pub fn set_virtualization(pid: u32, on: bool) -> Result<()> {
 
 /// Writes the memory of a process to the folder for temporary files, as the original does. Can take long.
 pub fn dump(pid: u32, name: &str) -> Result<PathBuf> {
+    use std::io::Seek;
     use std::os::windows::io::AsRawHandle;
     let target = process(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE)?;
     let stem = Path::new(name).file_stem().map_or("process".into(), |stem| stem.to_string_lossy());
@@ -157,15 +171,31 @@ pub fn dump(pid: u32, name: &str) -> Result<PathBuf> {
             }
         })
         .ok_or_else(|| Error::from(ERROR_FILE_EXISTS))?;
-    let file = file.map_err(Error::from)?;
+    let mut file = file.map_err(Error::from)?;
     let kind = MiniDumpWithFullMemory.0
         | MiniDumpWithHandleData.0
         | MiniDumpWithUnloadedModules.0
         | MiniDumpWithFullMemoryInfo.0
         | MiniDumpWithThreadInfo.0;
     let into = HANDLE(file.as_raw_handle());
-    if !unsafe { MiniDumpWriteDump(target.0, pid, into, kind, 0, 0, 0) }.is_some_and(BOOL::as_bool) {
-        let error = Error::from_thread();
+    let mut write = || {
+        file.set_len(0)?;
+        file.rewind()?;
+        match unsafe { MiniDumpWriteDump(target.0, pid, into, kind, 0, 0, 0) } {
+            Some(answer) if answer.as_bool() => Ok(()),
+            _ => Err(Error::from_thread()),
+        }
+    };
+    let mut answer = write();
+    // The memory changed while it was read, as it does in a process that has only just started.
+    for _ in 0..4 {
+        if !matches!(&answer, Err(error) if error.code() == ERROR_PARTIAL_COPY.to_hresult()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        answer = write();
+    }
+    if let Err(error) = answer {
         drop(file);
         let _ = std::fs::remove_file(&path);
         return Err(error);
